@@ -4,28 +4,20 @@ import re
 import subprocess
 import sys
 import time
-import urllib.parse
+import cv2
+import mediapipe as mp
 import requests
 
-VIDEO_URL = os.environ["VIDEO_URL"]
-CLIP_COUNT = int(os.environ.get("CLIP_COUNT", "20"))
+BASE_NAME = os.environ["BASE_NAME"]
+CLIP_COUNT = int(os.environ.get("CLIP_COUNT", "10"))
+VIDEO_FORMAT = os.environ.get("VIDEO_FORMAT", "vertical")
+FRAMING_MODE = os.environ.get("FRAMING_MODE", "face_track")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-RAPIDAPI_KEY = os.environ["RAPIDAPI_KEY"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-
-def extract_video_id(url):
-    parsed = urllib.parse.urlparse(url)
-    if parsed.hostname in ("youtu.be", "www.youtu.be"):
-        return parsed.path.lstrip("/").split("/")[0]
-    qs = urllib.parse.parse_qs(parsed.query)
-    if "v" in qs:
-        return qs["v"][0]
-    match = re.search(r"(?:shorts/|embed/|v/)([a-zA-Z0-9_-]{11})", url)
-    if match:
-        return match.group(1)
-    raise ValueError(f"Invalid YouTube URL: {url}")
+mp_face_mesh = mp.solutions.face_mesh
+mp_face_det = mp.solutions.face_detection
 
 
 def notify_telegram(text):
@@ -40,182 +32,23 @@ def notify_telegram(text):
             pass
 
 
-def get_server_country():
-    """Detects the ISO 3166 country code of the GitHub runner IP for RapidAPI cgeo."""
-    for ip_service in ("https://ipapi.co/country/", "https://ifconfig.co/country-iso"):
-        try:
-            res = requests.get(ip_service, timeout=8)
-            code = res.text.strip().upper()
-            if len(code) == 2 and code.isalpha():
-                return code
-        except Exception:
-            continue
-    return "US"
+def fetch_from_drive():
+    os.makedirs("work", exist_ok=True)
+    audio_remote = f"gdrive:input_audios/{BASE_NAME}.mp3"
+    video_remote = f"gdrive:input_videos/{BASE_NAME}.mp4"
 
+    local_audio = f"work/{BASE_NAME}.mp3"
+    local_video = f"work/{BASE_NAME}.mp4"
 
-def extract_mp4_from_response(data):
-    """Extracts the best combined MP4 URL (video+audio) or highest MP4."""
-    if not isinstance(data, dict):
-        return None
+    res_aud = subprocess.run(["rclone", "copyto", audio_remote, local_audio], capture_output=True, text=True)
+    if res_aud.returncode != 0 or not os.path.exists(local_audio):
+        raise RuntimeError(f"input_audios mein '{BASE_NAME}.mp3' nahi mila.")
 
-    # 1. Direct non-googlevideo proxy URLs first (not IP-locked)
-    for direct_key in ("downloadUrl", "download_url", "mp4", "file", "link", "url", "videoUrl"):
-        val = data.get(direct_key)
-        if isinstance(val, str) and val.startswith("http") and "googlevideo.com" not in val:
-            return val
+    res_vid = subprocess.run(["rclone", "copyto", video_remote, local_video], capture_output=True, text=True)
+    if res_vid.returncode != 0 or not os.path.exists(local_video):
+        raise RuntimeError(f"input_videos mein '{BASE_NAME}.mp4' nahi mila.")
 
-    # 2. YT-API / YTStream: formats (has audio+video combined) first, then adaptiveFormats
-    for key in ("formats", "adaptiveFormats"):
-        items = data.get(key, [])
-        if isinstance(items, list):
-            mp4s = [
-                f for f in items
-                if "video/mp4" in str(f.get("mimeType", "")) and f.get("url")
-            ]
-            if mp4s:
-                mp4s.sort(key=lambda x: int(x.get("height") or 0), reverse=True)
-                return mp4s[0]["url"]
-
-    # 3. YouTube Media Downloader: videos.items list
-    videos_obj = data.get("videos", {})
-    if isinstance(videos_obj, dict) and isinstance(videos_obj.get("items"), list):
-        mp4s = [
-            v for v in videos_obj["items"]
-            if v.get("extension") == "mp4" and v.get("hasAudio") and v.get("url")
-        ]
-        if not mp4s:
-            mp4s = [
-                v for v in videos_obj["items"]
-                if v.get("extension") == "mp4" and v.get("url")
-            ]
-        if mp4s:
-            mp4s.sort(key=lambda x: int(x.get("height") or 0), reverse=True)
-            return mp4s[0]["url"]
-
-    # 4. Nested containers (e.g., YT-API Video Download response)
-    for container_key in ("links", "data", "result", "downloads", "streams"):
-        container = data.get(container_key)
-        if isinstance(container, list):
-            mp4s = [
-                item for item in container
-                if isinstance(item, dict)
-                and (
-                    "mp4" in str(item.get("ext", "")).lower()
-                    or "mp4" in str(item.get("format", "")).lower()
-                    or "mp4" in str(item.get("type", "")).lower()
-                    or "mp4" in str(item.get("mimeType", "")).lower()
-                )
-                and (item.get("url") or item.get("link"))
-            ]
-            if mp4s:
-                return mp4s[0].get("url") or mp4s[0].get("link")
-        elif isinstance(container, dict):
-            for k, v in container.items():
-                if isinstance(v, str) and v.startswith("http") and "mp4" in k.lower():
-                    return v
-                if isinstance(v, dict) and v.get("url") and ("mp4" in k.lower() or "mp4" in str(v).lower()):
-                    return v["url"]
-
-    # 5. Any direct URL fallback
-    for direct_key in ("url", "link", "download_url", "downloadUrl", "videoUrl", "mp4"):
-        val = data.get(direct_key)
-        if isinstance(val, str) and val.startswith("http"):
-            return val
-
-    return None
-
-
-def download_with_fallback(video_id, output_path):
-    server_geo = get_server_country()
-    full_url = f"https://www.youtube.com/watch?v={video_id}"
-    print(f"Detected GitHub Runner Geo (cgeo): {server_geo}")
-
-    providers = [
-        {
-            "name": "YT-API (cgeo matched)",
-            "host": "yt-api.p.rapidapi.com",
-            "url": "https://yt-api.p.rapidapi.com/dl",
-            "params": {"id": video_id, "cgeo": server_geo},
-        },
-        {
-            "name": "YTStream (cgeo matched)",
-            "host": "ytstream-download-youtube-videos.p.rapidapi.com",
-            "url": "https://ytstream-download-youtube-videos.p.rapidapi.com/dl",
-            "params": {"id": video_id, "cgeo": server_geo},
-        },
-        {
-            "name": "YouTube Media Downloader",
-            "host": "youtube-media-downloader.p.rapidapi.com",
-            "url": "https://youtube-media-downloader.p.rapidapi.com/v2/video/details",
-            "params": {"videoId": video_id},
-        },
-        {
-            "name": "YT-API Video Download (v1)",
-            "host": "yt-api-video-download.p.rapidapi.com",
-            "url": "https://yt-api-video-download.p.rapidapi.com/get-download-urls",
-            "params": {"video_url": full_url},
-        },
-        {
-            "name": "YT-API Video Download (alt)",
-            "host": "yt-api-video-download.p.rapidapi.com",
-            "url": "https://yt-api-video-download.p.rapidapi.com/download",
-            "params": {"video_url": full_url},
-        },
-    ]
-
-    for idx, p in enumerate(providers, start=1):
-        print(f"[{idx}/{len(providers)}] Trying {p['name']}...")
-        headers = {
-            "x-rapidapi-key": RAPIDAPI_KEY,
-            "x-rapidapi-host": p["host"],
-        }
-        try:
-            res = requests.get(p["url"], headers=headers, params=p["params"], timeout=45)
-            if res.status_code == 429:
-                print(f"⚠️ {p['name']} quota exceeded (429). Switching...")
-                continue
-            if res.status_code != 200:
-                print(f"⚠️ {p['name']} HTTP {res.status_code}: {res.text[:150]}")
-                continue
-
-            data = res.json()
-            stream_url = extract_mp4_from_response(data)
-            if not stream_url:
-                print(f"⚠️ {p['name']} no MP4 URL. Keys: {list(data.keys())} | Sample: {str(data)[:180]}")
-                continue
-
-            print(f"✅ Got URL from {p['name']}. Downloading...")
-            dl = subprocess.run(
-                [
-                    "curl", "-sS", "-f", "-L",
-                    "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "-o", output_path,
-                    stream_url,
-                ],
-                capture_output=True,
-                text=True,
-            )
-            if dl.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 100_000:
-                return p["name"]
-            else:
-                print(f"⚠️ curl failed ({dl.returncode}): {dl.stderr.strip()[:160]}. Switching...")
-        except Exception as e:
-            print(f"⚠️ {p['name']} error: {e}. Switching...")
-
-    raise RuntimeError("Saare RapidAPI providers fail ho gaye ya sabka quota khatam ho gaya.")
-
-
-def extract_compressed_audio(local_video, audio_path):
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", local_video,
-        "-vn",
-        "-ac", "1",
-        "-ar", "16000",
-        "-b:a", "32k",
-        audio_path,
-    ]
-    subprocess.run(cmd, check=True)
+    return local_audio, local_video
 
 
 def upload_audio_to_gemini(audio_path):
@@ -256,12 +89,11 @@ def upload_audio_to_gemini(audio_path):
             timeout=15,
         )
         status_res.raise_for_status()
-        state = status_res.json().get("state")
-        if state == "ACTIVE":
+        if status_res.json().get("state") == "ACTIVE":
             return file_uri, file_name
         time.sleep(2)
 
-    raise RuntimeError("Gemini audio file processing timed out.")
+    raise RuntimeError("Gemini audio processing timed out.")
 
 
 def get_best_clips_from_audio(file_uri, count):
@@ -299,58 +131,241 @@ def delete_gemini_file(file_name):
         pass
 
 
-def cut_and_upload(local_video, video_id, clips):
+def get_target_dimensions(fmt):
+    if fmt == "square":
+        return 1080, 1080
+    elif fmt == "horizontal":
+        return 1920, 1080
+    return 1080, 1920
+
+
+def render_face_tracked_clip(raw_clip_path, out_file, target_w, target_h):
+    cap = cv2.VideoCapture(raw_clip_path)
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    crop_h = src_h
+    crop_w = min(src_w, int(crop_h * (target_w / target_h)))
+
+    temp_silent = raw_clip_path.replace(".mp4", "_silent.mp4")
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(temp_silent, fourcc, fps, (target_w, target_h))
+
+    current_cx = src_w / 2.0
+    target_cx = src_w / 2.0
+    hold_frames = 0
+    min_hold = int(fps * 1.5)
+
+    with mp_face_mesh.FaceMesh(
+        max_num_faces=3,
+        refine_landmarks=False,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5,
+    ) as face_mesh:
+        frame_idx = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+
+            if frame_idx % 5 == 0:
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                res = face_mesh.process(rgb)
+                if res.multi_face_landmarks:
+                    best_x = None
+                    best_score = -1.0
+                    for lm_list in res.multi_face_landmarks:
+                        lip_open = abs(lm_list.landmark[13].y - lm_list.landmark[14].y)
+                        nose_x = lm_list.landmark[1].x * src_w
+                        score = lip_open * 100.0 + 0.1
+                        if score > best_score:
+                            best_score = score
+                            best_x = nose_x
+
+                    if best_x is not None:
+                        if abs(best_x - target_cx) > (crop_w * 0.25) and hold_frames >= min_hold:
+                            target_cx = best_x
+                            hold_frames = 0
+                        elif abs(best_x - target_cx) <= (crop_w * 0.25):
+                            target_cx = 0.8 * target_cx + 0.2 * best_x
+
+            hold_frames += 1
+            current_cx = 0.88 * current_cx + 0.12 * target_cx
+
+            x1 = int(max(0, min(src_w - crop_w, current_cx - crop_w / 2.0)))
+            cropped = frame[0:crop_h, x1:x1 + crop_w]
+            resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_AREA)
+            writer.write(resized)
+            frame_idx += 1
+
+    cap.release()
+    writer.release()
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", temp_silent,
+            "-i", raw_clip_path,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-c:a", "aac", "-b:a", "128k",
+            out_file,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.remove(temp_silent)
+
+
+def detect_dual_speaker_centers(raw_clip_path):
+    cap = cv2.VideoCapture(raw_clip_path)
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 30
+    sample_indices = [int(total_frames * r) for r in (0.15, 0.35, 0.55, 0.75, 0.85)]
+
+    left_xs, right_xs = [], []
+    with mp_face_det.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
+        for idx in sample_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            res = detector.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            if res.detections:
+                for det in res.detections:
+                    bbox = det.location_data.relative_bounding_box
+                    cx = (bbox.xmin + bbox.width / 2.0) * src_w
+                    if cx < src_w * 0.5:
+                        left_xs.append(cx)
+                    else:
+                        right_xs.append(cx)
+    cap.release()
+
+    left_cx = int(sum(left_xs) / len(left_xs)) if left_xs else int(src_w * 0.28)
+    right_cx = int(sum(right_xs) / len(right_xs)) if right_xs else int(src_w * 0.72)
+    return left_cx, right_cx
+
+
+def render_split_screen_clip(raw_clip_path, out_file, target_w, target_h):
+    cap = cv2.VideoCapture(raw_clip_path)
+    src_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    src_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cap.release()
+
+    half_h = target_h // 2
+    box_w = min(src_w, int(src_h * (target_w / half_h)))
+    left_cx, right_cx = detect_dual_speaker_centers(raw_clip_path)
+
+    x_left = max(0, min(src_w - box_w, left_cx - box_w // 2))
+    x_right = max(0, min(src_w - box_w, right_cx - box_w // 2))
+
+    vf = (
+        f"[0:v]crop={box_w}:{src_h}:{x_left}:0,scale={target_w}:{half_h}[top];"
+        f"[0:v]crop={box_w}:{src_h}:{x_right}:0,scale={target_w}:{half_h}[bot];"
+        f"[top][bot]vstack=inputs=2[v]"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", raw_clip_path,
+            "-filter_complex", vf,
+            "-map", "[v]", "-map", "0:a:0",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-c:a", "aac", "-b:a", "128k",
+            out_file,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def render_center_clip(raw_clip_path, out_file, fmt, target_w, target_h):
+    if fmt == "square":
+        vf = f"crop=min(iw\\,ih):min(iw\\,ih),scale={target_w}:{target_h}"
+    elif fmt == "horizontal":
+        vf = f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(ih-oh)/2"
+    else:
+        vf = f"crop=ih*9/16:ih,scale={target_w}:{target_h}"
+
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", raw_clip_path,
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+            "-c:a", "aac", "-b:a", "128k",
+            out_file,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def process_and_upload_clips(local_video, clips):
     os.makedirs("shorts_out", exist_ok=True)
+    target_w, target_h = get_target_dimensions(VIDEO_FORMAT)
+
     for c in clips:
         idx = c["index"]
         safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", c["title"])[:35]
         start = float(c["start"])
         duration = max(10.0, float(c["end"]) - start)
+
+        raw_segment = f"work/raw_{idx:02d}.mp4"
         out_file = f"shorts_out/{idx:02d}_{safe_name}.mp4"
 
-        cmd = [
-            "ffmpeg", "-y",
-            "-ss", str(start),
-            "-i", local_video,
-            "-t", str(duration),
-            "-vf", "crop=ih*9/16:ih,scale=1080:1920",
-            "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-            "-c:a", "aac", "-b:a", "128k",
-            out_file,
-        ]
-        subprocess.run(cmd, check=True)
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-ss", str(start),
+                "-i", local_video,
+                "-t", str(duration),
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                "-c:a", "aac", "-b:a", "128k",
+                raw_segment,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
-    subprocess.run(["rclone", "copy", "shorts_out", f"gdrive:output_shorts/{video_id}"], check=True)
+        if FRAMING_MODE == "face_track" and VIDEO_FORMAT != "horizontal":
+            render_face_tracked_clip(raw_segment, out_file, target_w, target_h)
+        elif FRAMING_MODE == "split_screen" and VIDEO_FORMAT == "vertical":
+            render_split_screen_clip(raw_segment, out_file, target_w, target_h)
+        else:
+            render_center_clip(raw_segment, out_file, VIDEO_FORMAT, target_w, target_h)
+
+        if os.path.exists(raw_segment):
+            os.remove(raw_segment)
+
+    subprocess.run(["rclone", "copy", "shorts_out", f"gdrive:output_shorts/{BASE_NAME}"], check=True)
 
 
 def main():
-    video_id = extract_video_id(VIDEO_URL)
-    notify_telegram(f"⏳ Video fetch ho raha hai ({video_id})...")
+    start_time = time.time()
+    notify_telegram(f"📥 Drive se '{BASE_NAME}' ka audio aur video fetch ho raha hai...")
+    local_audio, local_video = fetch_from_drive()
 
-    os.makedirs("work", exist_ok=True)
-    local_video = f"work/{video_id}.mp4"
-    used_provider = download_with_fallback(video_id, local_video)
-
-    notify_telegram(f"📥 '{used_provider}' se download ho gaya! Full video 'input_videos/{video_id}' mein upload ho raha hai...")
-    subprocess.run(["rclone", "copy", local_video, f"gdrive:input_videos/{video_id}/"], check=True)
-
-    notify_telegram(f"🎧 Audio extract karke Gemini AI ko sunaya ja raha hai ({CLIP_COUNT} best reels ke liye)...")
-    audio_path = f"work/{video_id}.mp3"
-    extract_compressed_audio(local_video, audio_path)
-
-    file_uri, file_name = upload_audio_to_gemini(audio_path)
+    notify_telegram(f"🎧 Gemini 2.5 Flash audio sun kar {CLIP_COUNT} best moments nikal raha hai...")
+    file_uri, file_name = upload_audio_to_gemini(local_audio)
     try:
         clips = get_best_clips_from_audio(file_uri, CLIP_COUNT)
     finally:
         delete_gemini_file(file_name)
 
-    notify_telegram(f"✂️ {len(clips)} reels cut ho rahi hain...")
-    cut_and_upload(local_video, video_id, clips)
+    notify_telegram(f"🎬 {len(clips)} clips ({VIDEO_FORMAT} | {FRAMING_MODE}) render ho rahi hain...")
+    process_and_upload_clips(local_video, clips)
 
+    mins, secs = divmod(int(time.time() - start_time), 60)
     notify_telegram(
-        f"✅ Complete!\n"
-        f"• Full Video: Drive -> input_videos/{video_id}/\n"
-        f"• {len(clips)} Reels: Drive -> output_shorts/{video_id}/"
+        f"✅ Complete! ({mins}m {secs}s)\n"
+        f"• Folder: Drive -> output_shorts/{BASE_NAME}/\n"
+        f"• Clips: {len(clips)} | Format: {VIDEO_FORMAT} | Framing: {FRAMING_MODE}"
     )
 
 
