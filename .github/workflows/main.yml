@@ -22,7 +22,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg rclone
-          pip install -q requests mediapipe opencv-python-headless
+          pip install -q requests "mediapipe==0.10.21" "protobuf<5" opencv-python-headless
 
       - name: Setup rclone
         run: |
