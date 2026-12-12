@@ -16,7 +16,7 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg rclone python3-opencv python3-requests
+          sudo apt-get install -y ffmpeg rclone python3-opencv opencv-data python3-requests
 
       - name: Setup rclone
         run: |
