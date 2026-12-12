@@ -41,23 +41,17 @@ def notify_telegram(text):
 
 
 def extract_mp4_from_response(data):
-    """Extracts the highest-resolution MP4 URL across different RapidAPI response schemas."""
+    """Extracts the best MP4 URL (preferring non-googlevideo proxy links if present)."""
     if not isinstance(data, dict):
         return None
 
-    # 1. YTStream / YT-API style: formats / adaptiveFormats list
-    for key in ("formats", "adaptiveFormats"):
-        items = data.get(key, [])
-        if isinstance(items, list):
-            mp4s = [
-                f for f in items
-                if "video/mp4" in str(f.get("mimeType", "")) and f.get("url")
-            ]
-            if mp4s:
-                mp4s.sort(key=lambda x: int(x.get("height") or 0), reverse=True)
-                return mp4s[0]["url"]
+    # Check direct proxy download URLs first (non-IP-locked)
+    for direct_key in ("downloadUrl", "download_url", "file", "link", "url", "videoUrl"):
+        val = data.get(direct_key)
+        if isinstance(val, str) and val.startswith("http") and "googlevideo.com" not in val:
+            return val
 
-    # 2. YouTube Media Downloader style: videos.items list
+    # 1. YouTube Media Downloader: videos.items list
     videos_obj = data.get("videos", {})
     if isinstance(videos_obj, dict) and isinstance(videos_obj.get("items"), list):
         mp4s = [
@@ -73,7 +67,20 @@ def extract_mp4_from_response(data):
             mp4s.sort(key=lambda x: int(x.get("height") or 0), reverse=True)
             return mp4s[0]["url"]
 
-    # 3. YT-API Video Download / MP3-Video downloader style
+    # 2. YTStream / YT-API style: formats / adaptiveFormats list
+    for key in ("formats", "adaptiveFormats"):
+        items = data.get(key, [])
+        if isinstance(items, list):
+            mp4s = [
+                f for f in items
+                if "video/mp4" in str(f.get("mimeType", "")) and f.get("url")
+            ]
+            if mp4s:
+                # Prefer combined audio+video (formats) at 720p/360p for faster download & guaranteed audio
+                mp4s.sort(key=lambda x: int(x.get("height") or 0), reverse=True)
+                return mp4s[0]["url"]
+
+    # 3. Nested containers
     for container_key in ("links", "data", "result", "downloads"):
         container = data.get(container_key)
         if isinstance(container, list):
@@ -92,7 +99,6 @@ def extract_mp4_from_response(data):
                 if isinstance(v, str) and v.startswith("http") and "mp4" in k.lower():
                     return v
 
-    # 4. Direct top-level URL keys
     for direct_key in ("url", "link", "download_url", "downloadUrl", "videoUrl"):
         val = data.get(direct_key)
         if isinstance(val, str) and val.startswith("http"):
@@ -106,7 +112,13 @@ def download_with_fallback(video_id, output_path):
 
     providers = [
         {
-            "name": "YouTube Media Downloader",
+            "name": "YouTube Media Downloader (Proxy Merge)",
+            "host": "youtube-media-downloader.p.rapidapi.com",
+            "url": "https://youtube-media-downloader.p.rapidapi.com/v2/video/download",
+            "params": {"videoId": video_id, "quality": "720p"},
+        },
+        {
+            "name": "YouTube Media Downloader (Details)",
             "host": "youtube-media-downloader.p.rapidapi.com",
             "url": "https://youtube-media-downloader.p.rapidapi.com/v2/video/details",
             "params": {"videoId": video_id},
@@ -115,24 +127,18 @@ def download_with_fallback(video_id, output_path):
             "name": "YTStream - Download YouTube Videos",
             "host": "ytstream-download-youtube-videos.p.rapidapi.com",
             "url": "https://ytstream-download-youtube-videos.p.rapidapi.com/dl",
-            "params": {"id": video_id, "cgeo": "US"},
+            "params": {"id": video_id},
         },
         {
             "name": "YT-API",
             "host": "yt-api.p.rapidapi.com",
             "url": "https://yt-api.p.rapidapi.com/dl",
-            "params": {"id": video_id, "cgeo": "US"},
-        },
-        {
-            "name": "YT-API Video Download",
-            "host": "yt-api-video-download.p.rapidapi.com",
-            "url": "https://yt-api-video-download.p.rapidapi.com/dl",
             "params": {"id": video_id},
         },
         {
-            "name": "YouTube MP3 Audio Video downloader",
+            "name": "YouTube MP3 Audio Video downloader (mp4)",
             "host": "youtube-mp3-audio-video-downloader.p.rapidapi.com",
-            "url": "https://youtube-mp3-audio-video-downloader.p.rapidapi.com/download-mp4",
+            "url": "https://youtube-mp3-audio-video-downloader.p.rapidapi.com/get-mp4-download-link",
             "params": {"url": full_url},
         },
     ]
@@ -144,29 +150,37 @@ def download_with_fallback(video_id, output_path):
             "x-rapidapi-host": p["host"],
         }
         try:
-            res = requests.get(p["url"], headers=headers, params=p["params"], timeout=35)
+            res = requests.get(p["url"], headers=headers, params=p["params"], timeout=45)
             if res.status_code == 429:
-                print(f"⚠️ {p['name']} quota exceeded (429). Switching to next API...")
+                print(f"⚠️ {p['name']} quota exceeded (429). Switching...")
                 continue
             if res.status_code != 200:
-                print(f"⚠️ {p['name']} returned HTTP {res.status_code}: {res.text[:150]}")
+                print(f"⚠️ {p['name']} HTTP {res.status_code}: {res.text[:150]}")
                 continue
 
             data = res.json()
             stream_url = extract_mp4_from_response(data)
             if not stream_url:
-                print(f"⚠️ {p['name']} gave no valid MP4 URL. Keys: {list(data.keys())}")
+                print(f"⚠️ {p['name']} no MP4 URL. Keys: {list(data.keys())} | Sample: {str(data)[:180]}")
                 continue
 
-            print(f"✅ Got stream URL from {p['name']}. Downloading...")
+            print(f"✅ Got URL from {p['name']}. Downloading...")
             dl = subprocess.run(
-                ["curl", "-f", "-L", "-A", "Mozilla/5.0", "-o", output_path, stream_url],
+                [
+                    "curl", "-sS", "-f", "-L",
+                    "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                    "-H", "Referer: https://www.youtube.com/",
+                    "-H", "Origin: https://www.youtube.com",
+                    "-o", output_path,
+                    stream_url,
+                ],
                 capture_output=True,
+                text=True,
             )
             if dl.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 100_000:
                 return p["name"]
             else:
-                print(f"⚠️ Download failed from {p['name']} CDN link. Switching...")
+                print(f"⚠️ curl failed ({dl.returncode}): {dl.stderr.strip()[:160]}. Switching...")
         except Exception as e:
             print(f"⚠️ {p['name']} error: {e}. Switching...")
 
@@ -174,7 +188,6 @@ def download_with_fallback(video_id, output_path):
 
 
 def extract_compressed_audio(local_video, audio_path):
-    """Extracts lightweight mono 32kbps MP3 audio so even a 2-hour video is under 30MB."""
     cmd = [
         "ffmpeg", "-y",
         "-i", local_video,
@@ -188,7 +201,6 @@ def extract_compressed_audio(local_video, audio_path):
 
 
 def upload_audio_to_gemini(audio_path):
-    """Uploads the MP3 file to Gemini File API and waits until it is ACTIVE."""
     file_size = os.path.getsize(audio_path)
     init_url = f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={GEMINI_API_KEY}"
     init_headers = {
@@ -220,7 +232,6 @@ def upload_audio_to_gemini(audio_path):
     file_uri = file_info["uri"]
     file_name = file_info["name"]
 
-    # Wait for processing if needed
     for _ in range(30):
         status_res = requests.get(
             f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={GEMINI_API_KEY}",
