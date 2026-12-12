@@ -7,7 +7,7 @@ import time
 import cv2
 import requests
 
-BASE_NAME = os.environ["BASE_NAME"]
+BASE_NAME = os.environ["BASE_NAME"].strip()
 CLIP_COUNT = int(os.environ.get("CLIP_COUNT", "10"))
 VIDEO_FORMAT = os.environ.get("VIDEO_FORMAT", "vertical")
 FRAMING_MODE = os.environ.get("FRAMING_MODE", "face_track")
@@ -47,23 +47,77 @@ def notify_telegram(text):
             pass
 
 
+def get_rclone_remote():
+    res = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True)
+    remotes = [r.strip() for r in (res.stdout or "").splitlines() if r.strip()]
+    if not remotes:
+        raise RuntimeError("RCLONE_CONF mein koi remote nahi mila! Settings -> Secrets mein RCLONE_CONF check karein.")
+    for r in remotes:
+        if r.lower() in ("gdrive:", "drive:", "google:", "mydrive:"):
+            return r
+    return remotes[0]
+
+
+def find_matching_remote_file(remote, folder, base_name, exts):
+    res = subprocess.run(["rclone", "lsf", "--files-only", f"{remote}{folder}"], capture_output=True, text=True)
+    if res.returncode != 0:
+        err = (res.stderr or "").strip().splitlines()[-1:] or ["rclone lsf failed"]
+        raise RuntimeError(f"Drive folder '{folder}' access nahi ho paaya ({err[0]}).")
+
+    files = [f.strip() for f in (res.stdout or "").splitlines() if f.strip()]
+    norm_target = re.sub(r"[^a-z0-9]", "", base_name.lower())
+
+    for fname in files:
+        stem, ext = os.path.splitext(fname)
+        if ext.lower() in exts and stem.strip() == base_name:
+            return fname
+
+    for fname in files:
+        stem, ext = os.path.splitext(fname)
+        if ext.lower() in exts:
+            norm_stem = re.sub(r"[^a-z0-9]", "", stem.lower())
+            if norm_stem == norm_target or (len(norm_target) > 12 and norm_target[:20] in norm_stem):
+                return fname
+
+    return None
+
+
 def fetch_from_drive():
     os.makedirs("work", exist_ok=True)
-    audio_remote = f"gdrive:input_audios/{BASE_NAME}.mp3"
-    video_remote = f"gdrive:input_videos/{BASE_NAME}.mp4"
+    remote = get_rclone_remote()
+
+    vid_fname = find_matching_remote_file(remote, "input_videos", BASE_NAME, {".mp4", ".mkv", ".mov", ".webm"})
+    if not vid_fname:
+        raise RuntimeError(f"{remote}input_videos mein '{BASE_NAME}' se match karti koi video file nahi mili.")
+
+    local_video = os.path.join("work", vid_fname)
+    subprocess.run(["rclone", "copyto", f"{remote}input_videos/{vid_fname}", local_video], check=True)
 
     local_audio = f"work/{BASE_NAME}.mp3"
-    local_video = f"work/{BASE_NAME}.mp4"
+    aud_fname = find_matching_remote_file(remote, "input_audios", BASE_NAME, {".mp3", ".m4a", ".wav", ".aac", ".ogg"})
 
-    res_aud = subprocess.run(["rclone", "copyto", audio_remote, local_audio], capture_output=True, text=True)
-    if res_aud.returncode != 0 or not os.path.exists(local_audio):
-        raise RuntimeError(f"input_audios mein '{BASE_NAME}.mp3' nahi mila.")
+    if aud_fname:
+        downloaded_aud = os.path.join("work", aud_fname)
+        subprocess.run(["rclone", "copyto", f"{remote}input_audios/{aud_fname}", downloaded_aud], check=True)
+        if downloaded_aud.lower().endswith(".mp3"):
+            local_audio = downloaded_aud
+        else:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", downloaded_aud, "-vn", "-acodec", "libmp3lame", "-q:a", "4", local_audio],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+    else:
+        notify_telegram("ℹ️ input_audios mein matching audio nahi mili, video se audio extract kar raha hoon...")
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", local_video, "-vn", "-acodec", "libmp3lame", "-q:a", "4", local_audio],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
-    res_vid = subprocess.run(["rclone", "copyto", video_remote, local_video], capture_output=True, text=True)
-    if res_vid.returncode != 0 or not os.path.exists(local_video):
-        raise RuntimeError(f"input_videos mein '{BASE_NAME}.mp4' nahi mila.")
-
-    return local_audio, local_video
+    return remote, local_audio, local_video
 
 
 def upload_audio_to_gemini(audio_path):
@@ -307,7 +361,7 @@ def render_center_clip(raw_clip_path, out_file, fmt, target_w, target_h):
     )
 
 
-def process_and_upload_clips(local_video, clips):
+def process_and_upload_clips(remote, local_video, clips):
     os.makedirs("shorts_out", exist_ok=True)
     target_w, target_h = get_target_dimensions(VIDEO_FORMAT)
 
@@ -345,13 +399,13 @@ def process_and_upload_clips(local_video, clips):
         if os.path.exists(raw_segment):
             os.remove(raw_segment)
 
-    subprocess.run(["rclone", "copy", "shorts_out", f"gdrive:output_shorts/{BASE_NAME}"], check=True)
+    subprocess.run(["rclone", "copy", "shorts_out", f"{remote}output_shorts/{BASE_NAME}"], check=True)
 
 
 def main():
     start_time = time.time()
     notify_telegram(f"📥 Drive se '{BASE_NAME}' ka audio aur video fetch ho raha hai...")
-    local_audio, local_video = fetch_from_drive()
+    remote, local_audio, local_video = fetch_from_drive()
 
     notify_telegram(f"🎧 Gemini 2.5 Flash audio sun kar {CLIP_COUNT} best moments nikal raha hai...")
     file_uri, file_name = upload_audio_to_gemini(local_audio)
@@ -361,7 +415,7 @@ def main():
         delete_gemini_file(file_name)
 
     notify_telegram(f"🎬 {len(clips)} clips ({VIDEO_FORMAT} | {FRAMING_MODE}) render ho rahi hain...")
-    process_and_upload_clips(local_video, clips)
+    process_and_upload_clips(remote, local_video, clips)
 
     mins, secs = divmod(int(time.time() - start_time), 60)
     notify_telegram(
