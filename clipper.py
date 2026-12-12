@@ -15,7 +15,24 @@ CHAT_ID = os.environ.get("CHAT_ID", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-FACE_CASCADE = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+
+def load_face_cascade():
+    candidates = []
+    if hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
+        candidates.append(os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"))
+    candidates.extend([
+        "/usr/share/opencv4/haarcascades/haarcascade_frontalface_default.xml",
+        "/usr/share/opencv/haarcascades/haarcascade_frontalface_default.xml",
+    ])
+    for path in candidates:
+        if os.path.exists(path):
+            cascade = cv2.CascadeClassifier(path)
+            if not cascade.empty():
+                return cascade
+    raise RuntimeError("haarcascade_frontalface_default.xml file nahi mili.")
+
+
+FACE_CASCADE = load_face_cascade()
 
 
 def notify_telegram(text):
