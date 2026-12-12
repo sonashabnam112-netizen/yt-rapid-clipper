@@ -40,18 +40,43 @@ def notify_telegram(text):
             pass
 
 
+def get_server_country():
+    """Detects the ISO 3166 country code of the GitHub runner IP for RapidAPI cgeo."""
+    for ip_service in ("https://ipapi.co/country/", "https://ifconfig.co/country-iso"):
+        try:
+            res = requests.get(ip_service, timeout=8)
+            code = res.text.strip().upper()
+            if len(code) == 2 and code.isalpha():
+                return code
+        except Exception:
+            continue
+    return "US"
+
+
 def extract_mp4_from_response(data):
-    """Extracts the best MP4 URL (preferring non-googlevideo proxy links if present)."""
+    """Extracts the best combined MP4 URL (video+audio) or highest MP4."""
     if not isinstance(data, dict):
         return None
 
-    # Check direct proxy download URLs first (non-IP-locked)
-    for direct_key in ("downloadUrl", "download_url", "file", "link", "url", "videoUrl"):
+    # 1. Direct non-googlevideo proxy URLs first (not IP-locked)
+    for direct_key in ("downloadUrl", "download_url", "mp4", "file", "link", "url", "videoUrl"):
         val = data.get(direct_key)
         if isinstance(val, str) and val.startswith("http") and "googlevideo.com" not in val:
             return val
 
-    # 1. YouTube Media Downloader: videos.items list
+    # 2. YT-API / YTStream: formats (has audio+video combined) first, then adaptiveFormats
+    for key in ("formats", "adaptiveFormats"):
+        items = data.get(key, [])
+        if isinstance(items, list):
+            mp4s = [
+                f for f in items
+                if "video/mp4" in str(f.get("mimeType", "")) and f.get("url")
+            ]
+            if mp4s:
+                mp4s.sort(key=lambda x: int(x.get("height") or 0), reverse=True)
+                return mp4s[0]["url"]
+
+    # 3. YouTube Media Downloader: videos.items list
     videos_obj = data.get("videos", {})
     if isinstance(videos_obj, dict) and isinstance(videos_obj.get("items"), list):
         mp4s = [
@@ -67,39 +92,32 @@ def extract_mp4_from_response(data):
             mp4s.sort(key=lambda x: int(x.get("height") or 0), reverse=True)
             return mp4s[0]["url"]
 
-    # 2. YTStream / YT-API style: formats / adaptiveFormats list
-    for key in ("formats", "adaptiveFormats"):
-        items = data.get(key, [])
-        if isinstance(items, list):
-            mp4s = [
-                f for f in items
-                if "video/mp4" in str(f.get("mimeType", "")) and f.get("url")
-            ]
-            if mp4s:
-                # Prefer combined audio+video (formats) at 720p/360p for faster download & guaranteed audio
-                mp4s.sort(key=lambda x: int(x.get("height") or 0), reverse=True)
-                return mp4s[0]["url"]
-
-    # 3. Nested containers
-    for container_key in ("links", "data", "result", "downloads"):
+    # 4. Nested containers (e.g., YT-API Video Download response)
+    for container_key in ("links", "data", "result", "downloads", "streams"):
         container = data.get(container_key)
         if isinstance(container, list):
             mp4s = [
                 item for item in container
                 if isinstance(item, dict)
-                and ("mp4" in str(item.get("ext", "")).lower() or "mp4" in str(item.get("type", "")).lower() or "mp4" in str(item.get("mimeType", "")).lower())
+                and (
+                    "mp4" in str(item.get("ext", "")).lower()
+                    or "mp4" in str(item.get("format", "")).lower()
+                    or "mp4" in str(item.get("type", "")).lower()
+                    or "mp4" in str(item.get("mimeType", "")).lower()
+                )
                 and (item.get("url") or item.get("link"))
             ]
             if mp4s:
                 return mp4s[0].get("url") or mp4s[0].get("link")
         elif isinstance(container, dict):
             for k, v in container.items():
-                if isinstance(v, dict) and v.get("url") and ("mp4" in k.lower() or "mp4" in str(v).lower()):
-                    return v["url"]
                 if isinstance(v, str) and v.startswith("http") and "mp4" in k.lower():
                     return v
+                if isinstance(v, dict) and v.get("url") and ("mp4" in k.lower() or "mp4" in str(v).lower()):
+                    return v["url"]
 
-    for direct_key in ("url", "link", "download_url", "downloadUrl", "videoUrl"):
+    # 5. Any direct URL fallback
+    for direct_key in ("url", "link", "download_url", "downloadUrl", "videoUrl", "mp4"):
         val = data.get(direct_key)
         if isinstance(val, str) and val.startswith("http"):
             return val
@@ -108,38 +126,40 @@ def extract_mp4_from_response(data):
 
 
 def download_with_fallback(video_id, output_path):
+    server_geo = get_server_country()
     full_url = f"https://www.youtube.com/watch?v={video_id}"
+    print(f"Detected GitHub Runner Geo (cgeo): {server_geo}")
 
     providers = [
         {
-            "name": "YouTube Media Downloader (Proxy Merge)",
-            "host": "youtube-media-downloader.p.rapidapi.com",
-            "url": "https://youtube-media-downloader.p.rapidapi.com/v2/video/download",
-            "params": {"videoId": video_id, "quality": "720p"},
+            "name": "YT-API (cgeo matched)",
+            "host": "yt-api.p.rapidapi.com",
+            "url": "https://yt-api.p.rapidapi.com/dl",
+            "params": {"id": video_id, "cgeo": server_geo},
         },
         {
-            "name": "YouTube Media Downloader (Details)",
+            "name": "YTStream (cgeo matched)",
+            "host": "ytstream-download-youtube-videos.p.rapidapi.com",
+            "url": "https://ytstream-download-youtube-videos.p.rapidapi.com/dl",
+            "params": {"id": video_id, "cgeo": server_geo},
+        },
+        {
+            "name": "YouTube Media Downloader",
             "host": "youtube-media-downloader.p.rapidapi.com",
             "url": "https://youtube-media-downloader.p.rapidapi.com/v2/video/details",
             "params": {"videoId": video_id},
         },
         {
-            "name": "YTStream - Download YouTube Videos",
-            "host": "ytstream-download-youtube-videos.p.rapidapi.com",
-            "url": "https://ytstream-download-youtube-videos.p.rapidapi.com/dl",
-            "params": {"id": video_id},
+            "name": "YT-API Video Download (v1)",
+            "host": "yt-api-video-download.p.rapidapi.com",
+            "url": "https://yt-api-video-download.p.rapidapi.com/get-download-urls",
+            "params": {"video_url": full_url},
         },
         {
-            "name": "YT-API",
-            "host": "yt-api.p.rapidapi.com",
-            "url": "https://yt-api.p.rapidapi.com/dl",
-            "params": {"id": video_id},
-        },
-        {
-            "name": "YouTube MP3 Audio Video downloader (mp4)",
-            "host": "youtube-mp3-audio-video-downloader.p.rapidapi.com",
-            "url": "https://youtube-mp3-audio-video-downloader.p.rapidapi.com/get-mp4-download-link",
-            "params": {"url": full_url},
+            "name": "YT-API Video Download (alt)",
+            "host": "yt-api-video-download.p.rapidapi.com",
+            "url": "https://yt-api-video-download.p.rapidapi.com/download",
+            "params": {"video_url": full_url},
         },
     ]
 
@@ -169,8 +189,6 @@ def download_with_fallback(video_id, output_path):
                 [
                     "curl", "-sS", "-f", "-L",
                     "-H", "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                    "-H", "Referer: https://www.youtube.com/",
-                    "-H", "Origin: https://www.youtube.com",
                     "-o", output_path,
                     stream_url,
                 ],
@@ -184,7 +202,7 @@ def download_with_fallback(video_id, output_path):
         except Exception as e:
             print(f"⚠️ {p['name']} error: {e}. Switching...")
 
-    raise RuntimeError("Saare 5 RapidAPI providers fail ho gaye ya sabka quota khatam ho gaya.")
+    raise RuntimeError("Saare RapidAPI providers fail ho gaye ya sabka quota khatam ho gaya.")
 
 
 def extract_compressed_audio(local_video, audio_path):
