@@ -5,7 +5,6 @@ import subprocess
 import sys
 import time
 import cv2
-import mediapipe as mp
 import requests
 
 BASE_NAME = os.environ["BASE_NAME"]
@@ -16,8 +15,7 @@ CHAT_ID = os.environ.get("CHAT_ID", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 
-mp_face_mesh = mp.solutions.face_mesh
-mp_face_det = mp.solutions.face_detection
+FACE_CASCADE = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
 
 def notify_telegram(text):
@@ -139,6 +137,12 @@ def get_target_dimensions(fmt):
     return 1080, 1920
 
 
+def detect_faces_in_frame(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    faces = FACE_CASCADE.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
+    return faces
+
+
 def render_face_tracked_clip(raw_clip_path, out_file, target_w, target_h):
     cap = cv2.VideoCapture(raw_clip_path)
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
@@ -157,47 +161,31 @@ def render_face_tracked_clip(raw_clip_path, out_file, target_w, target_h):
     hold_frames = 0
     min_hold = int(fps * 1.5)
 
-    with mp_face_mesh.FaceMesh(
-        max_num_faces=3,
-        refine_landmarks=False,
-        min_detection_confidence=0.5,
-        min_tracking_confidence=0.5,
-    ) as face_mesh:
-        frame_idx = 0
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
+    frame_idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
 
-            if frame_idx % 5 == 0:
-                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                res = face_mesh.process(rgb)
-                if res.multi_face_landmarks:
-                    best_x = None
-                    best_score = -1.0
-                    for lm_list in res.multi_face_landmarks:
-                        lip_open = abs(lm_list.landmark[13].y - lm_list.landmark[14].y)
-                        nose_x = lm_list.landmark[1].x * src_w
-                        score = lip_open * 100.0 + 0.1
-                        if score > best_score:
-                            best_score = score
-                            best_x = nose_x
+        if frame_idx % 5 == 0:
+            faces = detect_faces_in_frame(frame)
+            if len(faces) > 0:
+                largest = max(faces, key=lambda b: b[2] * b[3])
+                best_x = largest[0] + largest[2] / 2.0
+                if abs(best_x - target_cx) > (crop_w * 0.25) and hold_frames >= min_hold:
+                    target_cx = best_x
+                    hold_frames = 0
+                elif abs(best_x - target_cx) <= (crop_w * 0.25):
+                    target_cx = 0.8 * target_cx + 0.2 * best_x
 
-                    if best_x is not None:
-                        if abs(best_x - target_cx) > (crop_w * 0.25) and hold_frames >= min_hold:
-                            target_cx = best_x
-                            hold_frames = 0
-                        elif abs(best_x - target_cx) <= (crop_w * 0.25):
-                            target_cx = 0.8 * target_cx + 0.2 * best_x
+        hold_frames += 1
+        current_cx = 0.88 * current_cx + 0.12 * target_cx
 
-            hold_frames += 1
-            current_cx = 0.88 * current_cx + 0.12 * target_cx
-
-            x1 = int(max(0, min(src_w - crop_w, current_cx - crop_w / 2.0)))
-            cropped = frame[0:crop_h, x1:x1 + crop_w]
-            resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_AREA)
-            writer.write(resized)
-            frame_idx += 1
+        x1 = int(max(0, min(src_w - crop_w, current_cx - crop_w / 2.0)))
+        cropped = frame[0:crop_h, x1:x1 + crop_w]
+        resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        writer.write(resized)
+        frame_idx += 1
 
     cap.release()
     writer.release()
@@ -226,21 +214,18 @@ def detect_dual_speaker_centers(raw_clip_path):
     sample_indices = [int(total_frames * r) for r in (0.15, 0.35, 0.55, 0.75, 0.85)]
 
     left_xs, right_xs = [], []
-    with mp_face_det.FaceDetection(model_selection=1, min_detection_confidence=0.5) as detector:
-        for idx in sample_indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ret, frame = cap.read()
-            if not ret:
-                continue
-            res = detector.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            if res.detections:
-                for det in res.detections:
-                    bbox = det.location_data.relative_bounding_box
-                    cx = (bbox.xmin + bbox.width / 2.0) * src_w
-                    if cx < src_w * 0.5:
-                        left_xs.append(cx)
-                    else:
-                        right_xs.append(cx)
+    for idx in sample_indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        faces = detect_faces_in_frame(frame)
+        for (x, y, w, h) in faces:
+            cx = x + w / 2.0
+            if cx < src_w * 0.5:
+                left_xs.append(cx)
+            else:
+                right_xs.append(cx)
     cap.release()
 
     left_cx = int(sum(left_xs) / len(left_xs)) if left_xs else int(src_w * 0.28)
