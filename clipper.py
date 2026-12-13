@@ -40,18 +40,31 @@ def notify_telegram(text):
         try:
             requests.post(
                 f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                json={"chat_id": CHAT_ID, "text": text},
+                json={"chat_id": CHAT_ID, "text": text[:4000]},
                 timeout=10,
             )
         except Exception:
             pass
 
 
+def parse_timestamp(val):
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if ":" in s:
+        parts = [float(p) for p in s.split(":")]
+        if len(parts) == 2:
+            return parts[0] * 60.0 + parts[1]
+        if len(parts) == 3:
+            return parts[0] * 3600.0 + parts[1] * 60.0 + parts[2]
+    return float(s)
+
+
 def get_rclone_remote():
     res = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True)
     remotes = [r.strip() for r in (res.stdout or "").splitlines() if r.strip()]
     if not remotes:
-        raise RuntimeError("RCLONE_CONF mein koi remote nahi mila! Settings -> Secrets mein RCLONE_CONF check karein.")
+        raise RuntimeError("RCLONE_CONF mein koi remote nahi mila.")
     for r in remotes:
         if r.lower() in ("gdrive:", "drive:", "google:", "mydrive:"):
             return r
@@ -136,7 +149,8 @@ def upload_audio_to_gemini(audio_path):
         json={"file": {"display_name": os.path.basename(audio_path)}},
         timeout=30,
     )
-    init_res.raise_for_status()
+    if not init_res.ok:
+        raise RuntimeError(f"Gemini upload init error ({init_res.status_code}): {init_res.text[:250]}")
     upload_url = init_res.headers["X-Goog-Upload-URL"]
 
     with open(audio_path, "rb") as f:
@@ -145,21 +159,26 @@ def upload_audio_to_gemini(audio_path):
             "X-Goog-Upload-Offset": "0",
             "X-Goog-Upload-Command": "upload, finalize",
         }
-        up_res = requests.post(upload_url, headers=upload_headers, data=f, timeout=180)
-        up_res.raise_for_status()
+        up_res = requests.post(upload_url, headers=upload_headers, data=f, timeout=300)
+        if not up_res.ok:
+            raise RuntimeError(f"Gemini upload error ({up_res.status_code}): {up_res.text[:250]}")
         file_info = up_res.json()["file"]
 
     file_uri = file_info["uri"]
     file_name = file_info["name"]
 
-    for _ in range(30):
+    for _ in range(60):
         status_res = requests.get(
             f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={GEMINI_API_KEY}",
             timeout=15,
         )
-        status_res.raise_for_status()
-        if status_res.json().get("state") == "ACTIVE":
+        if not status_res.ok:
+            raise RuntimeError(f"Gemini file status error ({status_res.status_code}): {status_res.text[:250]}")
+        state = status_res.json().get("state")
+        if state == "ACTIVE":
             return file_uri, file_name
+        if state == "FAILED":
+            raise RuntimeError("Gemini audio file processing failed.")
         time.sleep(2)
 
     raise RuntimeError("Gemini audio processing timed out.")
@@ -185,9 +204,11 @@ Return ONLY a valid JSON array where each item has:
         }],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    res = requests.post(api_url, json=payload, timeout=180)
-    res.raise_for_status()
-    return json.loads(res.json()["candidates"][0]["content"]["parts"][0]["text"])
+    res = requests.post(api_url, json=payload, timeout=300)
+    if not res.ok:
+        raise RuntimeError(f"Gemini API error ({res.status_code}): {res.text[:300]}")
+    raw_text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
+    return json.loads(raw_text)
 
 
 def delete_gemini_file(file_name):
@@ -210,8 +231,7 @@ def get_target_dimensions(fmt):
 
 def detect_faces_in_frame(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    faces = FACE_CASCADE.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
-    return faces
+    return FACE_CASCADE.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=5, minSize=(40, 40))
 
 
 def render_face_tracked_clip(raw_clip_path, out_file, target_w, target_h):
@@ -344,7 +364,7 @@ def render_center_clip(raw_clip_path, out_file, fmt, target_w, target_h):
     elif fmt == "horizontal":
         vf = f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,pad={target_w}:{target_h}:(ow-iw)/2:(ih-oh)/2"
     else:
-        vf = f"crop=ih*9/16:ih,scale={target_w}:{target_h}"
+        vf = f"crop=min(iw\\,ih*9/16):ih,scale={target_w}:{target_h}"
 
     subprocess.run(
         [
@@ -366,10 +386,11 @@ def process_and_upload_clips(remote, local_video, clips):
     target_w, target_h = get_target_dimensions(VIDEO_FORMAT)
 
     for c in clips:
-        idx = c["index"]
-        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", c["title"])[:35]
-        start = float(c["start"])
-        duration = max(10.0, float(c["end"]) - start)
+        idx = int(c["index"])
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(c.get("title", f"clip_{idx}")))[:35]
+        start = parse_timestamp(c["start"])
+        end = parse_timestamp(c["end"])
+        duration = max(10.0, end - start)
 
         raw_segment = f"work/raw_{idx:02d}.mp4"
         out_file = f"shorts_out/{idx:02d}_{safe_name}.mp4"
