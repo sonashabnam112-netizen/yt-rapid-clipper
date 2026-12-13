@@ -19,9 +19,11 @@ jobs:
           sudo apt-get install -y ffmpeg rclone python3-opencv opencv-data python3-requests
 
       - name: Setup rclone
+        env:
+          RCLONE_CONF_DATA: ${{ secrets.RCLONE_CONF }}
         run: |
           mkdir -p ~/.config/rclone
-          echo "${{ secrets.RCLONE_CONF }}" > ~/.config/rclone/rclone.conf
+          printf '%s\n' "$RCLONE_CONF_DATA" > ~/.config/rclone/rclone.conf
 
       - name: Run Gemini Clipper
         env:
